@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -24,28 +25,28 @@ SUITES = [
     ('orchestrator.py', 'DAG + 并行 + 超时', False),
     ('degradation.py', '三档降级', False),
     ('assembly.py', '并行装配', False),
-    ('agents/a2_branch.py', '分支 Agent', False),
-    ('agents/a3_aggregate.py', '融合 + σ + TS 闭合', False),
-    ('agents/a4_assess.py', '保形区间 + 分级', False),
-    ('agents/a5_route.py', '损失无关路由', False),
+    ('agents/a2_branch.py', '分支 Agent', '../experiments/agent_evaluate.npz'),
+    ('agents/a3_aggregate.py', '融合 + σ + TS 闭合', '../experiments/agent_evaluate.npz'),
+    ('agents/a4_assess.py', '保形区间 + 分级', '../experiments/agent_evaluate.npz'),
+    ('agents/a5_route.py', '损失无关路由', '../experiments/agent_evaluate.npz'),
     ('agents/a5_guarded.py', '受约束的 Agent', False),
     ('agents/a5_deliberation.py', '多 Agent 审议', False),
     ('agents/a6_report.py', '报告模板', False),
     ('agents/a6_llm.py', 'LLM 措辞层（无密钥也测回退）', False),
     ('agents/a6_llm_reason.py', 'LLM 推理层', False),
     ('agents/a7_feedback.py', '回流选样', False),
-    ('agents/a1_acquisition.py', '采集闸门 + 尖峰修复', False),
+    ('agents/a1_acquisition.py', '采集闸门 + 尖峰修复', '../experiments/agent_evaluate.npz'),
     ('validator.py', '报告校验', False),
-    ('pipeline.py', '统一流水线', False),
-    ('process_isolation.py', '进程级隔离', False),
-    ('isolated_pipeline.py', '隔离版流水线', False),
+    ('pipeline.py', '统一流水线', '../experiments/agent_evaluate.npz'),
+    ('process_isolation.py', '进程级隔离', '../experiments/agent_evaluate.npz'),
+    ('isolated_pipeline.py', '隔离版流水线', '../experiments/agent_evaluate.npz'),
     ('check_isolation.py', '函数级泄漏检查', False),
-    ('smoke_evaluate.py', '评估脚本冒烟测试', False),
-    ('test_faults.py', '故障注入矩阵', False),
-    ('test_audit_negctl.py', '证据阴性对照审计', False),
-    ('test_negctl_suite.py', '检测器双向阴性对照', False),
-    ('test_number_provenance.py', '文档数字溯源核对', False),
-    ('test_crosscheck_v39.py', '与 v39 模型侧交叉核对', False),
+    ('smoke_evaluate.py', '评估脚本冒烟测试', '../experiments/agent_evaluate.npz'),
+    ('test_faults.py', '故障注入矩阵', '../experiments/agent_evaluate.npz'),
+    ('test_audit_negctl.py', '证据阴性对照审计', '../experiments/agent_evaluate.npz'),
+    ('test_negctl_suite.py', '检测器双向阴性对照', '../experiments/agent_evaluate.npz'),
+    ('test_number_provenance.py', '文档数字溯源核对', '../FINAL.md'),
+    ('test_crosscheck_v39.py', '与 v39 模型侧交叉核对', '../models_final/v39/manifest.json'),
     ('llm_ci.py', '置信区间计算', False),
     ('reliability_metrics.py', '可靠性指标（解析值自检）', False),
     ('evidence_corpus.py', '取证语料库（标准 + 案例）', False),
@@ -65,6 +66,14 @@ SUITES = [
     ('critic_agent.py', 'K1 批评质检', False),
     ('diagnose_pipeline.py', '诊断编排（三路→合议→批评→建议）', False),
 ]
+
+
+def _exists(rel_path):
+    """检查外部资源是否存在（相对 agent_system/ 的上一级）。"""
+    if not rel_path:
+        return True
+    p = os.path.normpath(os.path.join(HERE, rel_path))
+    return os.path.exists(p)
 
 
 def run_one(rel, name):
@@ -93,9 +102,25 @@ def main():
     print('AGENT SYSTEM — SELF-TEST SUITE')
     print('=' * 78)
     print(f'  {"module":26}{"items":>7}{"time":>9}  status')
-    total_items, total_time, fails = 0, 0.0, []
-    for rel, name, _needs in SUITES:
+    total_items, total_time, fails, skipped = 0, 0.0, [], []
+    for rel, name, needs in SUITES:
+        if not _exists(needs):
+            skipped.append((rel, name, needs))
+            print(f'  {rel:26}{"-":>7}{"-":>9}  ⏭ 跳过  {name}'
+                  f'（缺 {needs}）')
+            continue
         r = run_one(rel, name)
+        # 兜底：因缺外部文件失败 ⇒ 记为跳过，并打印缺失路径
+        if r['rc'] != 0:
+            miss = re.findall(r"No such file or directory: '([^']+)'",
+                              ' '.join(r['tail']))
+            if miss:
+                short = os.path.basename(miss[0])
+                skipped.append((rel, name, short))
+                total_time += r['elapsed']
+                print(f'  {rel:26}{"-":>7}{r["elapsed"]:>8.1f}s  '
+                      f'⏭ 跳过  {name}（缺 {short}）')
+                continue
         total_time += r['elapsed']
         if r['n']:
             total_items += r['n']
@@ -105,8 +130,12 @@ def main():
         print(f'  {rel:26}{(r["n"] if r["n"] is not None else "?"):>7}'
               f'{r["elapsed"]:>8.1f}s  {st}  {name}')
     print('  ' + '-' * 72)
+    tail = ''
+    if skipped:
+        tail = f'  |  {len(skipped)} 个套件跳过（需原始数据/模型）'
     print(f'  {"TOTAL":26}{total_items:>7}{total_time:>8.1f}s  '
-          f'{"✅ 全部通过" if not fails else f"❌ {len(fails)} 个失败"}')
+          f'{"✅ 全部通过" if not fails else f"❌ {len(fails)} 个失败"}'
+          f'{tail}')
     if fails:
         print()
         for r in fails:

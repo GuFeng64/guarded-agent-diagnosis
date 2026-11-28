@@ -1,0 +1,6 @@
+    证书：data_modules=[]  module_arrays=0  pid=4596
+    泄漏探针返回：{'has_Y': True, 'Y_not_none': False, 'Y_shape': None}
+    ⚠️ 探针未能加载到 Y（数据路径可能不对）⇒ 本对照无效
+
+  B a3 自测的"新旧接口一致"是否为同源比较？
+    ⚠️ Aggregator.run 内部就是 fit+apply ⇒ 与"新路径"比较是**同源**
