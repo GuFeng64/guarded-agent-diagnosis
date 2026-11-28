@@ -76,7 +76,8 @@ NON_REPORTABLE = ('Lact', 'Urea')
 class Tools:
     """只读工具。**不接触真值**；只返回已结构化的量。"""
 
-    def __init__(self, ctx: dict):
+    def __init__(self, ctx: dict, standard_corpus=None, case_corpus=None,
+                 fold_k=None):
         """ctx 字段：
             targets        : 目标名列表
             lo, hi         : (nt,) 该样本的区间
@@ -88,8 +89,19 @@ class Tools:
             regret         : {target: {action: expected_loss}}
             degraded       : bool
             missing        : list
+
+        取证扩展（可选）：
+            standard_corpus : evidence_corpus.StandardCorpus ｜ 标准条文库
+            case_corpus     : evidence_corpus.CaseCorpus      ｜ 历史案例库
+            fold_k          : 当前评估折的编号（案例库必须已按此折留出）
+
+        每次调用都会记入 `self.trace`，供数值溯源使用。
         """
         self.ctx = ctx
+        self.standard = standard_corpus
+        self.cases = case_corpus
+        self.fold_k = fold_k
+        self.trace = []
 
     # ---- 各工具 ----
     def get_interval(self, target):
@@ -121,15 +133,139 @@ class Tools:
                 'missing': list(self.ctx.get('missing', [])),
                 'targets': list(self.ctx['targets'])}
 
+    # ---- 取证工具（agentic RAG；无对应语料时返回 unavailable）----
+    def search_standard(self, query, target=None):
+        """检索标准与规范条文。返回条目的 id / 标准名 / 要求原文。
+
+        ⚠️ 条目不含编造的条款号；`verify` 字段写明哪些内容需对照标准原文核对。
+        """
+        if self.standard is None:
+            return {'available': False, 'reason': '未启用标准库', 'hits': []}
+        hits = self.standard.search(str(query), k=3, topic=target)
+        out = {'available': True, 'query': str(query), 'target': target,
+               'n_hits': len(hits),
+               'hits': [{k: h.get(k) for k in
+                         ('id', 'standard', 'requirement', 'kind', 'value',
+                          'verify', 'score')} for h in hits]}
+        self._record('search_standard', {'query': query, 'target': target}, out)
+        return out
+
+    def search_similar_cases(self, target):
+        """检索同一成分的历史相似案例（**已按当前折留出**）。
+
+        返回历史预测值、当时处置、**事后参考法实测值**、当时是否判对档。
+        """
+        if self.cases is None:
+            return {'available': False, 'reason': '未启用案例库', 'cases': []}
+        ix = self.ctx['targets'].index(target)
+        yh = float(self.ctx['yhat'][ix]) if self.ctx.get('yhat') is not None \
+            else float((self.ctx['lo'][ix] + self.ctx['hi'][ix]) / 2.0)
+        hw = (float(self.ctx['hi'][ix]) - float(self.ctx['lo'][ix])) / 2.0
+        # ⭐ 结构性留出：在检索阶段就排除当前折（而不是事后断言）
+        got = self.cases.search_similar(target, yh, hw, k=3,
+                                        exclude_fold=self.fold_k)
+        # 纵深防御：再断言一次
+        if self.fold_k is not None:
+            self.cases.assert_no_leak(int(self.fold_k), got)
+        out = {'available': True, 'target': target, 'n_cases': len(got),
+               'cases': got}
+        self._record('search_similar_cases', {'target': target}, out)
+        return out
+
+    # ---- 信息通道（规则拿不到的）----
+    def get_closure(self):
+        """返回物理闭合残差：TS − (Fat + Prot + Lact + Âsh)。
+
+        ⭐ 规则只看单目标阈值，看不到跨目标矛盾。
+           残差绝对值越大，说明这组预测内部越不一致 ⇒ 更该复测。
+        """
+        c = self.ctx.get('closure')
+        if c is None:
+            return {'available': False, 'reason': '未提供闭合残差'}
+        out = {'available': True,
+               'residual': _safe(c.get('residual')),
+               'residual_abs': (_safe(abs(float(c['residual'])))
+                                if c.get('residual') is not None else None),
+               'ash_mean': _safe(c.get('ash_mean')),
+               'note': ('绝对值越大表示该组预测内部越不一致' if c else '')}
+        self._record('get_closure', {}, out)
+        return out
+
+    def get_local_risk(self, target):
+        """检索相似历史案例，返回经验**判档错误率**（条件风险估计）。
+
+        ⭐ 与保形半宽的区别：
+           保形半宽是常数，只有边际覆盖保证；
+           本工具给的是"与当前样本相似的过去样本里，判错档的比例"，
+           是逐样本的条件估计。
+        """
+        if self.cases is None:
+            return {'available': False, 'reason': '未启用案例库'}
+        try:
+            ix = self.ctx['targets'].index(target)
+        except ValueError:
+            return {'available': False, 'reason': f'未知目标 {target}'}
+        yh = (float(self.ctx['yhat'][ix]) if self.ctx.get('yhat') is not None
+              else float((self.ctx['lo'][ix] + self.ctx['hi'][ix]) / 2.0))
+        hw = (float(self.ctx['hi'][ix]) - float(self.ctx['lo'][ix])) / 2.0
+        got = self.cases.search_similar(target, yh, hw, k=5,
+                                        exclude_fold=self.fold_k)
+        if self.fold_k is not None:
+            self.cases.assert_no_leak(int(self.fold_k), got)
+        graded = [c for c in got if c.get('grade_ok') is not None]
+        n = len(graded)
+        k_err = sum(1 for c in graded if not c['grade_ok'])
+        out = {'available': True, 'target': target, 'n_cases': n,
+               'n_grade_error': k_err,
+               'error_rate': (float(k_err) / n if n else None),
+               'cases': [{'case_id': c['case_id'],
+                          'ref_value': c.get('ref_value'),
+                          'grade_ok': c.get('grade_ok'),
+                          'similarity': c.get('similarity')}
+                         for c in graded]}
+        self._record('get_local_risk', {'target': target}, out)
+        return out
+
+    # ---- trace ----
+    def _record(self, name, args, out):
+        self.trace.append({'tool': name, 'args': dict(args or {}),
+                           'numbers': sorted(_numbers_in(out)),
+                           'ids': sorted(h['id'] for h in out.get('hits', [])
+                                         if isinstance(h, dict) and 'id' in h)})
+
+    def trace_numbers(self):
+        """本次会话中所有工具返回过的数值（供溯源放宽）。"""
+        out = set()
+        for r in self.trace:
+            out |= set(r['numbers'])
+        return out
+
+    def trace_citation_ids(self):
+        out = set()
+        for r in self.trace:
+            out |= set(r['ids'])
+        return out
+
     # ---- 工具注册（供 LLM 的 tool schema 与本地执行）----
     def registry(self):
-        return {
+        reg = {
             'get_interval': (self.get_interval, {'target': 'str'}),
             'get_grade': (self.get_grade, {'target': 'str'}),
             'get_thresholds': (self.get_thresholds, {'target': 'str'}),
             'get_regret': (self.get_regret, {'target': 'str'}),
             'get_status': (self.get_status, {}),
         }
+        # 取证工具只在对应语料可用时开放，避免 LLM 调用必然失败的工具
+        if self.standard is not None:
+            reg['search_standard'] = (self.search_standard,
+                                      {'query': 'text', 'target': 'str'})
+        if self.cases is not None:
+            reg['search_similar_cases'] = (self.search_similar_cases,
+                                           {'target': 'str'})
+            reg['get_local_risk'] = (self.get_local_risk, {'target': 'str'})
+        if self.ctx.get('closure') is not None:
+            reg['get_closure'] = (self.get_closure, {})
+        return reg
 
     def call(self, name, args):
         reg = self.registry()
@@ -149,9 +285,14 @@ class Tools:
         """给 LLM 的 function-calling schema"""
         out = []
         for name, (fn, spec) in self.registry().items():
-            props = {k: {'type': 'string',
-                         'enum': list(self.ctx['targets'])}
-                     for k, v in spec.items() if v == 'str'}
+            props = {}
+            for k, v in spec.items():
+                if v == 'str':
+                    props[k] = {'type': 'string',
+                                'enum': list(self.ctx['targets'])}
+                elif v == 'text':
+                    props[k] = {'type': 'string',
+                                'description': '自由文本查询关键词'}
             out.append({'type': 'function', 'function': {
                 'name': name,
                 'description': {
@@ -160,6 +301,10 @@ class Tools:
                     'get_thresholds': '查询某目标的分档阈值与合规限值',
                     'get_regret': '查询某目标三个动作的期望损失',
                     'get_status': '查询系统退化状态',
+                    'search_standard': '检索标准与规范条文，取得可引用的依据原文',
+                    'search_similar_cases': '检索同成分的历史相似案例与事后实测结果',
+                    'get_local_risk': '查询相似历史案例中判错档的比例（条件风险估计）',
+                    'get_closure': '查询物理闭合残差（TS 与组分求和的差）',
                 }[name],
                 'parameters': {'type': 'object',
                                'properties': props,
@@ -175,6 +320,54 @@ def _safe(v):
         return None
 
 
+#: 可被引用的小数位数（与 _allowed_numbers 保持一致）
+_FMT_ND = (0, 1, 2, 3, 4)
+
+
+def _fmt_variants(f):
+    """一个浮点数在报告里可能出现的全部写法。"""
+    out = set()
+    try:
+        f = float(f)
+    except Exception:
+        return out
+    if not np.isfinite(f):
+        return out
+    for nd in _FMT_ND:
+        out.add(f'{f:.{nd}f}')
+    return out
+
+
+def _numbers_in(obj, _depth=0):
+    """递归收集一个结构里出现的**全部数值写法**，含字符串中的数字。
+
+    用途：把检索工具返回内容里的数值并入数值溯源白名单。
+    ⚠️ 字符串也要扫：标准条文里带「3.1 g/100g」这类数值，
+       只扫数值字段会把合法引用误判为伪造。
+    """
+    out = set()
+    if _depth > 8 or obj is None or isinstance(obj, bool):
+        return out
+    if isinstance(obj, dict):
+        for v in obj.values():
+            out |= _numbers_in(v, _depth + 1)
+        return out
+    if isinstance(obj, (list, tuple, set)):
+        for v in obj:
+            out |= _numbers_in(v, _depth + 1)
+        return out
+    if isinstance(obj, (int, float, np.integer, np.floating)):
+        return _fmt_variants(obj)
+    if isinstance(obj, str):
+        for tok in re.findall(r'-?\d+\.?\d*', obj):
+            try:
+                out |= _fmt_variants(float(tok.rstrip('.')))
+            except Exception:
+                pass
+        return out
+    return out
+
+
 # ---------------------------------------------------------------- 提议与门控
 
 @dataclass
@@ -184,6 +377,10 @@ class Proposal:
     source: str = 'llm'          # 'llm' | 'rule'
     n_tool_calls: int = 0
     raw: Any = None
+    #: 引用的标准条目 id 列表（第 1 步新增；供 G8 校验可解析性）
+    citations: List[str] = field(default_factory=list)
+    #: 本轮是否调用过标准检索（由代码登记，不由模型申报）
+    used_standard_search: bool = False
 
     def __repr__(self):
         return (f'Proposal({self.source}, n_tool={self.n_tool_calls}, '
@@ -209,7 +406,13 @@ class Guard:
              'G4_valid_reason', 'G5_numbers_traceable',
              'G6_not_worst_action')
 
-    def check(self, prop: Proposal, ctx: dict) -> GuardResult:
+    def check(self, prop: Proposal, ctx: dict, extra_numbers=None,
+              resolver=None) -> GuardResult:
+        """逐条门控。
+
+        extra_numbers : 检索工具返回内容中的数值，并入 G5 白名单
+        resolver      : 标准条目 id → 引用字符串；提供时启用 G8 引用校验
+        """
         res = GuardResult(ok=True)
         targets = list(ctx['targets'])
 
@@ -254,7 +457,7 @@ class Guard:
             res.violations.append(f'G4 非法理由码：{bad4[:5]}')
 
         # G5 提议中出现的数值必须可溯源
-        bad5 = self._check_numbers(prop, ctx)
+        bad5 = self._check_numbers(prop, ctx, extra_numbers)
         res.checked['G5_numbers_traceable'] = not bad5
         if bad5:
             res.violations.append(f'G5 数值不可溯源：{bad5[:5]}')
@@ -275,12 +478,29 @@ class Guard:
         if bad6:
             res.violations.append(f'G6 report 是期望损失最高的动作：{bad6}')
 
+        # G8 引用校验
+        #   · 有引用 ⇒ 必须全部可解析
+        #   · 调用过 search_standard 却无引用 ⇒ 视为"查了却不说依据"，判违规
+        cites = list(getattr(prop, 'citations', None) or [])
+        # ⭐ 查过检索这一事实由 decide() 在调门前写入（不由模型申报）
+        used_search = bool(getattr(prop, 'used_standard_search', False))
+        bad8 = [c for c in cites if resolver(c) is None] if resolver else []
+        if bad8:
+            res.checked['G8_citations_resolvable'] = False
+            res.violations.append(f'G8 引用不可解析：{bad8[:5]}')
+        elif used_search and not cites:
+            res.checked['G8_citations_resolvable'] = False
+            res.violations.append('G8 调用过标准检索但未给出任何引用')
+        else:
+            res.checked['G8_citations_resolvable'] = True
+        res.checked['G8_used_standard_search'] = True
+
         res.ok = all(res.checked.values())
         return res
 
     # ---- G5 实现：数值白名单 ----
     @staticmethod
-    def _allowed_numbers(ctx):
+    def _allowed_numbers(ctx, extra=None):
         """白名单 = **工具能告诉 LLM 的全部量**。
 
         ⚠️ 曾经漏掉 `width = hi - lo`（`get_interval` 明确返回它），
@@ -297,8 +517,7 @@ class Guard:
             except Exception:
                 return
             if np.isfinite(f):
-                for nd in (0, 1, 2, 3, 4):
-                    allow.add(f'{f:.{nd}f}')
+                allow.update(_fmt_variants(f))   # 注意：不能用 |= （会变成局部变量）
 
         for t in ctx['targets']:
             ix = ctx['targets'].index(t)
@@ -315,14 +534,17 @@ class Guard:
             add(ctx.get('compliance', {}).get(t))
             for v in (ctx.get('regret', {}).get(t) or {}).values():
                 add(v)
+        # ⭐ 溯源扩展：检索返回内容中的数值同样可被引用
+        for v in (extra or ()):
+            allow.add(str(v))
         return allow
 
-    def _check_numbers(self, prop, ctx):
+    def _check_numbers(self, prop, ctx, extra=None):
         raw = prop.raw
         if raw is None:
             return []
         s = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
-        allow = self._allowed_numbers(ctx)
+        allow = self._allowed_numbers(ctx, extra)
         bad = []
         for tok in re.findall(r'-?\d+\.\d+|-?\d+', s):
             t = tok.lstrip('+').rstrip('.')
@@ -347,11 +569,17 @@ class GuardedAgent:
     MAX_ROUNDS = 4
 
     def __init__(self, router=None, model='deepseek-chat',
-                 base_url='https://api.deepseek.com', timeout=60.0):
+                 base_url='https://api.deepseek.com', timeout=60.0,
+                 standard_corpus=None, case_corpus=None, fold_k=None):
         self.router = router
         self.model = model
         self.base_url = base_url
         self.timeout = timeout
+        # 取证扩展（可选）：不提供时行为与之前完全一致
+        self.standard_corpus = standard_corpus
+        self.case_corpus = case_corpus
+        self.fold_k = fold_k
+        self._tools = None
 
     # ---- API 可用性 ----
     @property
@@ -382,8 +610,31 @@ class GuardedAgent:
             info['fallback'] = True
             return rule, GuardResult(ok=True, checked={'llm_error': True}), info
 
+        # ②b 引用自动登记（机械记账，不依赖模型申报）
+        #     Agent 调过 search_standard 拿到的条目 id 由代码并入 citations
+        try:
+            # ⭐ "查过检索"这一事实先无条件登记（即使没取到 id，
+            #    也说明 Agent 查了；此时若无引用，G8 应判违规）
+            if self._used_standard_search():
+                prop.used_standard_search = True
+            auto = self._collect_auto_citations()
+            if auto:
+                prop.used_standard_search = True
+                seen = list(prop.citations or [])
+                for cid in auto:
+                    if cid not in seen:
+                        seen.append(cid)
+                prop.citations = seen
+                info['auto_citations'] = list(auto)
+        except Exception:                            # noqa: BLE001
+            pass
+
         # ③ 门控
-        g = Guard().check(prop, ctx)
+        extra = (self._tools.trace_numbers()
+                 if self._tools is not None else None)
+        resolver = (self.standard_corpus.resolve_citation
+                    if self.standard_corpus is not None else None)
+        g = Guard().check(prop, ctx, extra_numbers=extra, resolver=resolver)
         info['guard_ok'] = g.ok
         info['violations'] = list(g.violations)
 
@@ -393,6 +644,33 @@ class GuardedAgent:
         info['fallback'] = True
         info['adopted'] = 'rule'
         return rule, g, info
+
+    # ---- 引用自动登记 ----
+    def _collect_auto_citations(self):
+        """从工具调用记录里收集 `search_standard` 返回过的条目 id。
+
+        ⭐ 为什么由代码做：引用登记是机械记账，不是判断。
+           实测表明模型在多条件数值比较与记账类操作上都不可靠，
+           由代码登记后，引用不依赖"模型记不记得写"。
+        """
+        if self._tools is None:
+            return []
+        ids = []
+        for rec in getattr(self._tools, 'trace', []) or []:
+            if rec.get('tool') != 'search_standard':
+                continue
+            # trace 每条记录的键为 ['tool','args','numbers','ids']
+            for x in (rec.get('ids') or []):
+                xid = str(x)
+                if xid and xid not in ids:
+                    ids.append(xid)
+        return ids
+
+    def _used_standard_search(self):
+        if self._tools is None:
+            return False
+        return any((rec.get('tool') == 'search_standard')
+                   for rec in (getattr(self._tools, 'trace', []) or []))
 
     # ---- 规则决策（回退）----
     def _rule_proposal(self, ctx) -> Proposal:
@@ -474,7 +752,9 @@ class GuardedAgent:
     def _llm_proposal(self, ctx, info) -> Proposal:
         import requests
         key = os.environ['LLM_API_KEY']
-        tools = Tools(ctx)
+        tools = Tools(ctx, standard_corpus=self.standard_corpus,
+                      case_corpus=self.case_corpus, fold_k=self.fold_k)
+        self._tools = tools
         schema = tools.schema()
 
         sys_msg = (
@@ -484,9 +764,16 @@ class GuardedAgent:
             '- Lact 与 Urea 不可报告，只能 reference\n'
             '- 若某目标的可报告性分级为 reject，不得 report\n'
             '- 你可以调用工具查询区间、分级、阈值、期望损失、退化状态\n'
+            '- 若提供了 search_standard / search_similar_cases，'
+            '可在需要依据或历史经验时调用；引用到的标准条目请写入 citations\n'
+            '- 若提供了 get_local_risk，它给出"相似历史样本判错档的比例"，'
+            '这是逐样本的条件风险估计，比常数区间更有针对性；'
+            '该比例超过复测成本时，复测更划算\n'
+            '- 若提供了 get_closure，闭合残差绝对值大说明这组预测内部不一致，'
+            '可作为复测的依据\n'
             '- 理由码只能取：' + ', '.join(CONCEPT_CODES) + '\n'
             '最终必须输出 JSON：{"actions":{目标:动作},'
-            '"reasons":{目标:[理由码]}}'
+            '"reasons":{目标:[理由码]}, "citations":[标准条目id]}'
         )
         user_msg = ('目标列表：' + ', '.join(ctx['targets']) +
                     '\n请先查询必要信息，再给出决策。')

@@ -34,6 +34,15 @@ ONLINE_FUNCS = {
 }
 #: 函数名含这些词 ⇒ 视为校准/评估，允许访问真值
 OFFLINE_HINTS = ('calibrat', 'metrics', 'coverage', 'cost', 'conformal')
+
+#: 显式登记的离线例外：(模块文件名, 函数名) → 理由
+#: 用于"函数名撞上 ONLINE_FUNCS、但语义上确属离线"的情形。
+#: 每条都必须有测试证明**同模块的在线路径不接触真值**。
+OFFLINE_ALLOW = {
+    ('evidence_corpus.py', 'build'):
+        '构造历史案例库的入口，Y 是其他折的真值（历史经验），离线调用；'
+        '同模块在线路径 search_similar / for_fold 不接触真值',
+}
 #: 真值标识
 TRUTH = ('Y', 'cow')
 
@@ -86,6 +95,8 @@ def scan_file(rel):
             continue
         if any(h in name.lower() for h in OFFLINE_HINTS):
             continue                      # 校准/评估函数，允许
+        if (os.path.basename(rel), name) in OFFLINE_ALLOW:
+            continue                      # 显式登记的离线例外
         if name in ONLINE_FUNCS:
             problems.append((name, sorted(hit), '在线路径访问真值'))
         else:
@@ -132,6 +143,10 @@ def main():
         print(f'  ❌ {len(fails)} 个模块的在线路径访问真值')
         return 1
     print('  ✅ 所有模块的**在线路径**均不接触真值')
+    if OFFLINE_ALLOW:
+        print(f'  ℹ️  显式离线例外 {len(OFFLINE_ALLOW)} 条：')
+        for (m, fn), why in sorted(OFFLINE_ALLOW.items()):
+            print(f'     {m}::{fn} — {why[:60]}')
     if warns:
         print(f'  ℹ️  {len(warns)} 个模块有需人工复核的真值引用（多为评估/校准）：')
         for rel, ps in warns:

@@ -67,12 +67,44 @@ class Reporter:
 
     # ---------- 结构化报告（唯一权威数值来源）----------
     def build(self, *, sample_id, yhat_row, lo_row, hi_row, decision,
-              grades, degraded=False, missing=None, alpha=0.10):
-        """构造结构化报告。yhat_row / lo_row / hi_row 为单样本一维数组。"""
+              grades, degraded=False, missing=None, alpha=0.10, ad_row=None,
+              diagnosis=None):
+        """构造结构化报告。yhat_row / lo_row / hi_row 为单样本一维数组。
+
+        `ad_row`：可选的适用范围域判定结果列表（与 targets 同序）。
+        提供时，每个成分额外带 'ad_verdict' 与 'ad_note'。
+
+        `diagnosis`：可选的诊断结论（来自 S1 合议 + K1 批评 + 排查建议）。
+            期望字段：
+                conclusion / confidence / agreement / consensus /
+                conflict / advice{steps,urgency,rationale} /
+                evidence_numbers[] / n_entries / critiques[]
+        """
+        diag = None
+        if diagnosis is not None:
+            adv = dict(diagnosis.get('advice') or {})
+            diag = {
+                'conclusion': str(diagnosis.get('conclusion') or ''),
+                'confidence': float(diagnosis.get('confidence') or 0.0),
+                'agreement': float(diagnosis.get('agreement') or 0.0),
+                'consensus': bool(diagnosis.get('consensus')),
+                'conflict': (str(diagnosis['conflict'])
+                             if diagnosis.get('conflict') else None),
+                'n_entries': int(diagnosis.get('n_entries') or 0),
+                'steps': [str(x) for x in (adv.get('steps') or [])][:6],
+                'urgency': str(adv.get('urgency') or 'routine'),
+                'rationale': str(adv.get('rationale') or '')[:300],
+                'evidence_numbers': [str(x) for x in
+                                     (diagnosis.get('evidence_numbers')
+                                      or [])],
+                'critiques': [str(x) for x in
+                              (diagnosis.get('critiques') or [])][:6],
+            }
         items = {}
         for t in self.targets:
             ti = self.targets.index(t)
             g = grades.get(t, {})
+            ad = ad_row[ti] if ad_row is not None else None
             items[t] = {
                 'target': t,
                 'value': float(yhat_row[ti]),
@@ -82,6 +114,13 @@ class Reporter:
                 'rpd': float(g.get('rpd', float('nan'))),
                 'grade': str(g.get('code', 'unknown')),
                 'reportable': bool(g.get('reportable', False)),
+                'ad_verdict': (str(getattr(ad, 'verdict', 'unknown'))
+                               if ad is not None else 'unknown'),
+                'ad_note': (str(getattr(ad, 'reason', ''))
+                            if ad is not None else ''),
+                'ad_observed': ([float(x) for x in getattr(ad, 'observed', ())]
+                                if ad is not None and
+                                hasattr(ad, 'observed') else []),
             }
         return {
             'sample_id': str(sample_id),
@@ -90,6 +129,7 @@ class Reporter:
             'degraded': bool(degraded),
             'missing_branches': list(missing or []),
             'items': items,
+            'diagnosis': diag,
         }
 
     # ---------- 渲染（模板；可选 LLM 只改文字）----------
@@ -119,10 +159,32 @@ class Reporter:
         note = ('本报告含降级结果（缺失分支：'
                 + (','.join(report['missing_branches']) or '无')
                 + '）' if report['degraded'] else '分支完整')
+        diag = report.get('diagnosis')
+        diag_block = '' if not diag else self._render_diagnosis(diag)
         return tpl.format(sample_id=report['sample_id'],
                           verdict=report['decision'],
                           lines='\n'.join(lines),
-                          note=note)
+                          note=note) + diag_block
+
+    # ---------- 诊断块渲染 ----------
+    def _render_diagnosis(self, diag):
+        """渲染【诊断】块。**只引用结构化字段，不做推断。**"""
+        head = (f'\n【诊断】结论：{diag["conclusion"] or "未定"}'
+                f' ｜ 置信度 {diag["confidence"]:.2f}'
+                f' ｜ 一致度 {diag["agreement"] * 100:.0f}%'
+                f' ｜ {"三路一致" if diag["consensus"] else "存在分歧"}')
+        if diag.get('conflict'):
+            head += f'（{diag["conflict"]}）'
+        rows = [head]
+        if diag.get('critiques'):
+            rows.append('  质检意见：' + '；'.join(diag['critiques']))
+        if diag.get('steps'):
+            rows.append(f'  建议（{diag["urgency"]}）：')
+            for k, st in enumerate(diag['steps'], 1):
+                rows.append(f'    {k}. {st}')
+        if diag.get('rationale'):
+            rows.append(f'  依据：{diag["rationale"]}')
+        return '\n'.join(rows)
 
     # ---------- 数值溯源（白名单）----------
     def allowed_numbers(self, report):
@@ -145,6 +207,15 @@ class Reporter:
             v = it.get('rpd')
             if v is not None and np.isfinite(v):
                 allow.add(f'{float(v):.2f}')       # 模板用 2 位
+            # 适用范围域的观测范围（若报告里出现该数值）
+            for v2 in (it.get('ad_observed') or []):
+                try:
+                    f2 = float(v2)
+                except Exception:
+                    continue
+                if np.isfinite(f2):
+                    for nd in (0, 1, 2, 3, 4):
+                        allow.add(f'{f2:.{nd}f}')
         # 区间水平（如 90 / 95）—— 模板里是整数百分比
         lvl = float(report.get('interval_level', 0.9)) * 100
         allow.add(f'{lvl:.0f}')
@@ -152,6 +223,20 @@ class Reporter:
         sid = str(report.get('sample_id', ''))
         for m in re.findall(r'\d+', sid):
             allow.add(m)
+
+        # ---- 诊断块 ----
+        diag = report.get('diagnosis')
+        if diag:
+            # 置信度（模板用 .2f）与一致度（模板用整数百分比）
+            allow.add(f'{diag["confidence"]:.2f}')
+            allow.add(f'{diag["agreement"] * 100:.0f}')
+            # 一致性表述里出现的百分比
+            allow.add(f'{diag["agreement"]:.2f}')
+            # 诊断证据里的数字（原样 token）——建议里引用它们时可溯源
+            for tok in (diag.get('evidence_numbers') or []):
+                tokn = str(tok).strip()
+                if tokn:
+                    allow.add(tokn)
         return allow
 
     def verify_numbers_strict(self, report, text):

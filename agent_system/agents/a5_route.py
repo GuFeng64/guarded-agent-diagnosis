@@ -61,6 +61,15 @@ PRICE_WEIGHTS = {'Fat': 1.0, 'Prot': 1.0, 'TS': 0.0}
 #: 合规不达标的代价倍数（整批拒收 vs 无损失）
 COMPLIANCE_PENALTY = 10.0
 
+#: 动作的成本（与损失函数**同一量纲**，以「判错一档 = 1.0」为基准单位）
+#:  一次复测约相当于 1/5 个判错档的代价；一次参考法约为 3/5 个
+#:  ⇒ 分档损失下，判错概率超过 0.20 时复测划算；超过 0.60 时参考法划算
+RETEST_COST = 0.20
+REFERENCE_COST = 0.60
+#: threshold 策略的默认阈值（与期望损失同量纲）
+#: step610 实测：最优阈值在 0.20–0.30 之间，阈值规则优于预算规则 18.2%
+DECISION_THRESHOLD = RETEST_COST
+
 
 def loss_linear(y, yhat, t):
     """线性计价：L = w·|y − ŷ|（与样本水平无关，因单价为常数）"""
@@ -99,6 +108,8 @@ class Router:
         self.reportable = list(reportable or
                                [t for t in ('Fat', 'Prot', 'TS')
                                 if t in self.ix])
+        # ⭐ 可报告目标的**整数列索引**（名字列表不能直接用于 numpy 索引）
+        self._rep_idx = [self.ix[t] for t in self.reportable if t in self.ix]
         self.c_test = float(c_test)
 
     # ---------- 期望损失（核心）----------
@@ -117,15 +128,18 @@ class Router:
         E = np.zeros((n, nt))
         ts = [target] if target else self.reportable
         us = np.linspace(-1.0, 1.0, n_grid)
+        # ⭐ 积分宽度用**常数 q**，与 A4 报告给用户的区间完全一致。
+        #    曾经的 σ 缩放（w = q·σ/σ̄）已弃用：step584 实测归一化保形在
+        #    覆盖率偏差、宽度、条件覆盖均匀性三个维度都更差，
+        #    σ 与绝对误差的相关只有 0.08–0.29，不足以调节区间宽度。
+        #    σ 现在只作为**排序信号**（见 plan 的 linear 分支）。
         for t in ts:
             if t not in self.ix:
                 continue
             ti = self.ix[t]
-            s = sigma[:, ti]
-            sm = s.mean() + 1e-12
-            w = q[ti] * (s / sm)              # 每样本区间半宽
+            w = float(q[ti])
             for i in range(n):
-                ys = yhat[i, ti] + us * w[i]
+                ys = yhat[i, ti] + us * w
                 E[i, ti] = float(np.mean(L(ys, yhat[i, ti], t)))
         return E
 
@@ -138,15 +152,62 @@ class Router:
 
     # ---------- 规划 ----------
     def plan(self, yhat, sigma, q, budget_frac, policy='expected_loss',
-             loss='grade', target=None, seed=0):
+             loss='grade', target=None, seed=0, threshold=None):
+        """规划复测名单。
+
+        policy：
+            'expected_loss' / 'greedy_sigma' / 'random' —— 原有的排序类策略
+            'threshold' —— 逐目标用阈值判定，预算只作上限（**推荐**）
+        """
         n = yhat.shape[0]
         K = int(round(budget_frac * n))
+
+        # ---------- threshold 策略（逐目标）----------
+        if policy == 'threshold':
+            thr = float(DECISION_THRESHOLD if threshold is None
+                        else threshold)
+            E = self.expected_loss(yhat, sigma, q, loss=loss)
+            per_target = {}
+            capped = False
+            for t in self.reportable:
+                if t not in self.ix:
+                    continue
+                ti = self.ix[t]
+                m = E[:, ti] > thr
+                if int(m.sum()) > K:
+                    capped = True
+                    order = np.argsort(-E[:, ti])
+                    keep = np.zeros(n, dtype=bool)
+                    keep[order[:K]] = True
+                    m = m & keep
+                per_target[t] = m
+            any_ret = np.zeros(n, dtype=bool)
+            for m in per_target.values():
+                any_ret |= m
+            decision = np.where(any_ret, 'retest', 'report').astype(object)
+            score = E[:, [self.ix[t] for t in self.reportable]].sum(axis=1)
+            return {'score': score,
+                    'retest_idx': np.where(any_ret)[0],
+                    'report_idx': np.where(~any_ret)[0],
+                    'decision': decision,
+                    'per_target': per_target,
+                    'budget': K, 'policy': 'threshold',
+                    'loss': loss, 'threshold': thr,
+                    'capped': bool(capped)}
+
         if policy == 'expected_loss':
             E = self.expected_loss(yhat, sigma, q, loss=loss, target=target)
             score = E[:, self.ix[target]] if target else self.sample_score(E)
+            # ⭐ 线性损失 + 常数宽度 ⇒ 期望损失对所有样本相同（∝ q），
+            #    退化为常数，无法排序。此时改用 σ 作为排序信号。
+            #    （数学上「按期望损失排序 ≡ 按 σ 排序」只在线性缩放宽度下成立，
+            #      常数宽度下这个等价关系不存在。）
+            if np.ptp(score) < 1e-12:
+                score = (sigma[:, self.ix[target]] if target
+                         else sigma[:, self._rep_idx].mean(1))
         elif policy == 'greedy_sigma':
             score = (sigma[:, self.ix[target]] if target
-                     else sigma[:, self.reportable].mean(1))
+                     else sigma[:, self._rep_idx].mean(1))
         elif policy == 'random':
             score = np.random.default_rng(seed).random(n)
         else:

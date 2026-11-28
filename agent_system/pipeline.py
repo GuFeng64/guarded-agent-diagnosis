@@ -44,6 +44,38 @@ from orchestrator import Orchestrator, CANONICAL_BRANCHES  # noqa: E402
 __all__ = ['NIRPipeline', 'PipelineConfig']
 
 
+def _load_corpora():
+    """加载标准库与案例库，供 Agentic RAG 使用。
+
+    标准库：内置 40 条，无需外部文件。
+    案例库：读 `experiments/evidence_cases_3ds.pkl` 预建缓存
+            （已按 dataset / fold 分区，`for_fold(k)` 会排除第 k 折）。
+
+    任一项加载失败都返回 None，不影响主流程（检索工具因而不注册）。
+    """
+    sc = None
+    try:
+        from evidence_corpus import StandardCorpus
+        sc = StandardCorpus()
+    except Exception:                                  # noqa: BLE001
+        sc = None
+    cc = None
+    try:
+        import pickle
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(here, '..', 'experiments',
+                                  'evidence_cases_3ds.pkl'),
+                     os.path.join(here, 'evidence_cases_3ds.pkl')):
+            if os.path.isfile(cand):
+                with open(cand, 'rb') as f:
+                    cc = pickle.load(f)
+                break
+    except Exception:                                  # noqa: BLE001
+        cc = None
+    return sc, cc
+
+
+
 class PipelineConfig:
     """流水线配置（集中管理，便于复现）。"""
 
@@ -91,7 +123,10 @@ class NIRPipeline:
     # ---------- 主流程 ----------
     def run(self, *, yhat, sigma, q, branches=None, decisions_grades=None,
             budget_frac=None, loss=None, Y=None, cow=None,
-            X_views=None, apply_a1=False):
+            X_views=None, apply_a1=False, ad=None, fold_of=None,
+            emit_handoff=False, handoff_extra=None,
+            standard_corpus=None, case_corpus=None, fold_k=None,
+            auto_load_corpus=True):
         """执行流水线。
 
         必要输入：yhat (n,nt) ｜ sigma (n,nt) ｜ q (nt,)
@@ -142,6 +177,26 @@ class NIRPipeline:
         missing = ([b for b in CANONICAL_BRANCHES if b not in branches]
                    if branches is not None else [])
 
+        # ---------- 适用范围域（可选，仅作报告上下文）----------
+        # ⭐ 定位：不参与排序（实测 AURC 不如 σ），只提供
+        #    "该预测是否落在训练观测范围之外"这一可解释信息。
+        ad_rows = None
+        if ad is not None and fold_of is not None:
+            ad_rows = []
+            for i in range(n):
+                rs = ad.check_row(int(fold_of[i]), yhat[i])
+                ad_rows.append(rs)
+            sev = [max((r.severity for r in rs), default=0) for rs in ad_rows]
+            self._note(f'适用域：{sum(1 for x in sev if x > 0)}/{n} 个样本有成分越界')
+            out['ad'] = [{'verdicts': [r.verdict for r in rs],
+                          'scores': [round(r.score, 4) for r in rs],
+                          'worst': max((r.verdict for r in rs),
+                                       key=lambda v: {'ok': 0, 'suspect': 1,
+                                                      'extrapolation': 2,
+                                                      'impossible': 3}[v],
+                                       default='ok')}
+                         for rs in ad_rows]
+
         # ---------- A4 评估：区间 + 分级 ----------
         A4 = Assessor(self.folds, Y if Y is not None else np.zeros((n, nt)),
                       cfg.targets)
@@ -184,7 +239,22 @@ class NIRPipeline:
         # ---------- A5b Guarded Agent（可选决策模式）----------
         if cfg.decision_mode == 'guarded':
             from agents.a5_guarded import GuardedAgent
-            ag = GuardedAgent()
+            from agents.a5_route import RETEST_COST, REFERENCE_COST
+
+            # ⭐ Agentic RAG：Agent 自主决定是否检索、检索什么、检索几轮
+            sc, cc = standard_corpus, case_corpus
+            if auto_load_corpus and (sc is None or cc is None):
+                sc2, cc2 = _load_corpora()
+                sc = sc if sc is not None else sc2
+                cc = cc if cc is not None else cc2
+            ag = GuardedAgent(standard_corpus=sc, case_corpus=cc,
+                              fold_k=fold_k)
+            self._note(f'A5b: RAG standard={sc is not None} '
+                       f'case={cc is not None} fold_k={fold_k}')
+            out['rag'] = {'standard': sc is not None,
+                          'case': cc is not None, 'fold_k': fold_k}
+            # ⭐ 逐样本逐目标的期望损失（常数 q 积分，与报告区间一致）
+            ER = R.expected_loss(yhat, sigma, Q, loss=loss)
             ctxs = []
             for i in range(n):
                 ctxs.append({
@@ -200,9 +270,14 @@ class NIRPipeline:
                                   'Lact': (), 'Urea': ()},
                     'compliance': {'Fat': 3.1, 'Prot': 2.9, 'TS': None,
                                    'Lact': None, 'Urea': None},
-                    'regret': {t: {'report': float(Q[cfg.targets.index(t)])
-                                   * float(sigma[i, cfg.targets.index(t)]),
-                                   'retest': 1.0, 'reference': 3.0}
+                    # ⭐ regret 三项必须**同量纲**才能比较。
+                    #    旧版 report 用 q·σ（目标单位的平方），与无量纲的
+                    #    1.0 / 3.0 不可比，导致 report 恒为最小、G6 永不触发。
+                    #    现改为：report = 该损失函数下的真实期望损失，
+                    #    复测/参考法 = 同一「判错一档 = 1.0」量纲的成本。
+                    'regret': {t: {'report': float(ER[i, cfg.targets.index(t)]),
+                                   'retest': float(RETEST_COST),
+                                   'reference': float(REFERENCE_COST)}
                                for t in cfg.targets
                                if t in cfg.reportable},
                     'degraded': degraded,
@@ -253,11 +328,41 @@ class NIRPipeline:
                             lo_row=LO[i], hi_row=HI[i],
                             decision=plan['decision'][i], grades=grades,
                             degraded=degraded, missing=missing,
-                            alpha=cfg.alpha)
+                            alpha=cfg.alpha,
+                            ad_row=(ad_rows[i] if ad_rows else None))
             reports.append(rep)
             texts.append(Rep.render(rep, template=llm_tpl))
         out['reports'] = reports
         out['texts'] = texts
+
+        # ---------- 交接单（可选）----------
+        # ⭐ 定位：把"转参考法"三个字升级为可执行的交付物。
+        #    只进结构化输出，不进模板文本（避免新增数值溯源负担）。
+        if emit_handoff:
+            from handoff import build_handoffs, sort_handoffs, summary as hsum
+            he = dict(handoff_extra or {})
+            rows = []
+            for i in range(n):
+                acts = None
+                if cfg.decision_mode == 'guarded' and 'guarded' in out:
+                    gp = out['guarded']['props'][i]
+                    acts = dict(gp.actions)
+                hs = build_handoffs(
+                    sample_id=f'S{i:03d}', targets=cfg.targets,
+                    yhat_row=yhat[i], lo_row=LO[i], hi_row=HI[i],
+                    grades=grades, decision=plan['decision'][i],
+                    actions=acts,
+                    grade_thr=he.get('grade_thr') or {},
+                    compliance=he.get('compliance') or {},
+                    degraded=degraded, missing=missing,
+                    reportable=cfg.reportable,
+                    citations=he.get('citations') or [])
+                rows.append(sort_handoffs(hs))
+            flat = [h for r in rows for h in r]
+            out['handoffs'] = [[h.as_dict() for h in r] for r in rows]
+            out['handoff_summary'] = hsum(flat)
+            self._note(f'交接单：{len(flat)} 条'
+                       f'（{out["handoff_summary"]["by_priority"]}）')
 
         # ---------- V 校验（唯一见真值）----------
         if Y is not None:
