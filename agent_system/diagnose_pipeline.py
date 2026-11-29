@@ -39,11 +39,8 @@ def _d1_role(*, X_views, reference, agent):
     return run
 
 
-def _d2_role(*, checker, yhat_map, sigma_map, ash, ref_center, ref_scale):
     """D2 跨目标一致性：用参考法回验（需独立测得的 TS）。"""
     def run(bb, ctx):
-        out = checker.check(yhat_map, sigma_map, ref_center=ref_center,
-                            ref_scale=ref_scale, ash=ash)
         ctx['d2'] = out
         z = out.get('z_residual')
         crit = out.get('criterion') or ''
@@ -103,17 +100,12 @@ def run_diagnosis(*, sample_id: str,
         roles['D1_anomaly'] = _d1_role(X_views=X_views,
                                        reference=reference,
                                        agent=anomaly_agent)
-    if (cross_checker is not None and yhat_map is not None
-            and sigma_map is not None and ts_reference is not None):
-        # ⭐ 用参考法值替换 TS：必须**写进 yhat_map**，
-        #    否则 residual() 里 TS 项会被跳过，残差退化成组分和
-        ym = dict(yhat_map)
-        sm = dict(sigma_map)
-        ym['TS'] = float(ts_reference)
-        sm['TS'] = float(ref_ts_sigma)
-        roles['D2_cross_target'] = _d2_role(
-            checker=cross_checker, yhat_map=ym, sigma_map=sm, ash=ash,
-            ref_center=ref_center, ref_scale=ref_scale)
+    # ⭐ 成分一致性检验（原 D2）已移除：
+    #    单光谱预测所有成分时，各成分误差相关、TS 由结构性闭合产生，
+    #    闭合残差由设计决定。四个候选信号在 E_report 之上
+    #    最大增量 ΔAUC = +0.006，无实质贡献。
+    #    详见 AGENT_SYSTEM.md 5.5 与章程 7.34。
+    #    cross_target.py 保留为独立模块，有独立参考测量时仍可外部调用。
     if attributor is not None and branch_preds is not None:
         roles['D3_divergence'] = _d3_role(attributor=attributor,
                                           preds=branch_preds,
@@ -226,35 +218,35 @@ def _self_test() -> int:
         and 'decision' not in (r2['session'] or {}))
     chk('ran 含 D3', 'D3_divergence' in r2['session']['ran'])
 
-    # ④ 缺参数的角色被跳过（D2 需要参考法 TS）
+    # ④ 成分一致性检验（原 D2）已移除：即使传入它的参数也不应产出该角色
     from cross_target import CrossTargetChecker
     ck = CrossTargetChecker(['Fat', 'Prot', 'Lact', 'TS'])
     r3 = run_diagnosis(sample_id='S4', trigger_kwargs={'manual': True},
-                       cross_checker=ck,
-                       yhat_map={'Fat': 4.0, 'Prot': 3.5, 'Lact': 4.8,
-                                 'TS': 13.0},
-                       sigma_map={'Fat': 0.2, 'Prot': 0.07, 'Lact': 0.1},
-                       ts_reference=None)      # 缺参考法值
-    chk('缺参考法值时跳过 D2', r3['diagnosis'] is None)
-
-    # ⑤ 有参考法值时 D2 可跑
-    r4 = run_diagnosis(sample_id='S5', trigger_kwargs={'manual': True},
                        cross_checker=ck,
                        yhat_map={'Fat': 5.5, 'Prot': 3.5, 'Lact': 4.8,
                                  'TS': 13.0},
                        sigma_map={'Fat': 0.2, 'Prot': 0.07, 'Lact': 0.1},
                        ts_reference=13.0, ash=0.7)
-    chk('有参考法值时 D2 可跑', r4['diagnosis'] is not None)
-    chk('D2 写入黑板', r4['diagnosis']['n_entries'] >= 1)
-    # ⭐ 回归测试：TS 参考值必须真的被减掉
-    import re as _re
-    ev = ' '.join(r4['diagnosis'].get('evidence_numbers') or [])
-    _res = [e for e in (r4['diagnosis'].get('evidence_numbers') or [])]
-    # r4 的输入：Fat 5.5 + Prot 3.5 + Lact 4.8 + ash 0.7 = 14.5，TS_ref 13.0
-    # ⇒ 正确残差应为 +1.5（而不是 14.5）
-    chk('D2 残差已减去 TS 参考值',
-        any(abs(float(x) - 1.5) < 0.01 for x in _res
-            if _re.fullmatch(r'-?\d+(?:\.\d+)?', str(x))))
+    chk('只传 D2 参数时不产出诊断',
+        r3['diagnosis'] is None and 'no_role_available' in r3['reasons'])
+    chk('D2 已不在角色列表中',
+        'D2_cross_target' not in (r3['session'] or {}).get('ran', []))
+
+    # ⑤ D1 与 D3 两路时都能跑，且黑板条目数 >= 2
+    from a8_anomaly import AnomalyAgent
+    n = 200
+    rng = np.random.default_rng(0)
+    base_x = np.sin(np.linspace(0, 3, n)) * 0.5 + 1.0
+    Xv = {'v0': base_x + rng.normal(0, 0.01, n),
+          'v1': base_x + rng.normal(0, 0.01, n),
+          'v2': base_x + rng.normal(0, 0.01, n),
+          'v3': base_x + rng.normal(0, 0.01, n)}
+    r4 = run_diagnosis(sample_id='S5', trigger_kwargs={'manual': True},
+                       X_views=Xv, anomaly_agent=AnomalyAgent(),
+                       attributor=DivergenceAttributor(BR, sigma_thr=0.05),
+                       branch_preds=preds)
+    chk('D1+D3 两路可跑', r4['diagnosis'] is not None)
+    chk('两路时黑板 >= 2 条', r4['diagnosis']['n_entries'] >= 2)
 
     # ⑥ 建议层缺省时不崩
     chk('无建议 agent 时不崩',
@@ -263,6 +255,7 @@ def _self_test() -> int:
     # ⑦ 证据数字被收集（供报告白名单）
     chk('证据数字已收集',
         isinstance(r4['diagnosis']['evidence_numbers'], list))
+
 
     # ⑧ 多路同时可用
     from a8_anomaly import AnomalyAgent
