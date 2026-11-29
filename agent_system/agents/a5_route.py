@@ -113,8 +113,11 @@ class Router:
         self.c_test = float(c_test)
 
     # ---------- 期望损失（核心）----------
+    #: σ 感知风险的默认缩放指数（step636 实测最优）
+    SIGMA_GAMMA = 0.5
+
     def expected_loss(self, yhat, sigma, q, loss='grade', target=None,
-                      n_grid=21):
+                      n_grid=21, gamma=0.0, sigma_typical=None):
         """E[L] 对每个样本积分。
 
         yhat   (n, nt) 点预测
@@ -137,11 +140,41 @@ class Router:
             if t not in self.ix:
                 continue
             ti = self.ix[t]
-            w = float(q[ti])
+            w0 = float(q[ti])
             for i in range(n):
+                w = w0
+                # ⭐ γ>0 时把 σ 纳入积分宽度：只用于风险排序，
+                #    不用于报告区间（报告区间须用常数 q 才保住边际覆盖）
+                if gamma > 0 and sigma_typical is not None:
+                    st_arr = np.asarray(sigma_typical, dtype=float)
+                    if st_arr.ndim == 2:            # (n, nt)
+                        st = float(st_arr[i, ti])
+                    elif st_arr.ndim == 1:          # (nt,)
+                        st = float(st_arr[ti])
+                    else:                            # 标量
+                        st = float(st_arr)
+                    st = st if st > 1e-12 else 1.0
+                    w = w0 * (max(float(sigma[i, ti]), 1e-12) / st) ** gamma
                 ys = yhat[i, ti] + us * w
                 E[i, ti] = float(np.mean(L(ys, yhat[i, ti], t)))
         return E
+
+    def expected_loss_sigma_aware(self, yhat, sigma, q, sigma_typical,
+                                  loss='grade', gamma=None, n_grid=21):
+        """σ 感知的期望损失，用于风险排序。
+
+        ⚠️ 结果用于**排序与阈值**，不要用它构造报告区间。
+        报告区间仍取 [ŷ − q, ŷ + q]，保住边际覆盖。
+
+        ⚠️ sigma_typical 必须与 yhat 的列对齐：
+           (n, nt) 或 (nt,) 或标量。
+           不要只传可报告成分的列。
+        """
+
+        g = self.SIGMA_GAMMA if gamma is None else float(gamma)
+        return self.expected_loss(yhat, sigma, q, loss=loss,
+                                  n_grid=n_grid, gamma=g,
+                                  sigma_typical=sigma_typical)
 
     # ---------- 样本级得分 ----------
     def sample_score(self, E):

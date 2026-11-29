@@ -33,7 +33,7 @@ DEFAULT_BASE = 'https://api.deepseek.com'
 DEFAULT_MODEL = 'deepseek-chat'
 
 #: 参与合议的角色
-VOTERS = ('D1_anomaly', 'D2_cross_target', 'D3_divergence')
+VOTERS = ('D1_anomaly', 'D2_branch', 'D3_divergence')
 
 #: 一致度阈值
 AGREE_THR = 0.60
@@ -216,7 +216,7 @@ def _self_test() -> int:
     bb = Blackboard('S1')
     bb.post('D1_anomaly', 'verdict', '尖峰：单点突变', evidence=('z=31',),
             confidence=0.8, quote='fault=spike')
-    bb.post('D2_cross_target', 'hypothesis', '尖峰：残差偏大',
+    bb.post('D2_branch', 'hypothesis', '尖峰：残差偏大',
             evidence=('r=0.4',), confidence=0.6, quote='fault=spike')
     bb.post('D3_divergence', 'hypothesis', '尖峰：分支分歧',
             evidence=('σ=0.3',), confidence=0.7, quote='fault=spike')
@@ -230,7 +230,7 @@ def _self_test() -> int:
     bb2 = Blackboard('S2')
     bb2.post('D1_anomaly', 'verdict', '尖峰', evidence=('a',),
              confidence=0.5, quote='fault=spike')
-    bb2.post('D2_cross_target', 'hypothesis', '噪声', evidence=('b',),
+    bb2.post('D2_branch', 'hypothesis', '噪声', evidence=('b',),
              confidence=0.5, quote='fault=noise')
     bb2.post('D3_divergence', 'hypothesis', '尖峰', evidence=('c',),
              confidence=0.5, quote='fault=spike')
@@ -253,7 +253,7 @@ def _self_test() -> int:
     bb4 = Blackboard('S4')
     bb4.post('D1_anomaly', 'verdict', '尖峰', evidence=(), confidence=0.9,
              quote='fault=spike')
-    bb4.post('D2_cross_target', 'verdict', '噪声', evidence=('b',),
+    bb4.post('D2_branch', 'verdict', '噪声', evidence=('b',),
              confidence=0.5, quote='fault=noise')
     s4 = sa.consolidate(bb4)
     chk('无证据条目被排除', s4.conclusion == 'noise')

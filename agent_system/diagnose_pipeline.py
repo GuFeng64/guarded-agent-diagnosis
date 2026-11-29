@@ -44,13 +44,29 @@ def _d1_role(*, X_views, reference, agent):
         ctx['d2'] = out
         z = out.get('z_residual')
         crit = out.get('criterion') or ''
-        bb.post('D2_cross_target', 'hypothesis',
+        bb.post('D2_branch', 'hypothesis',
                 f'闭合一致性检验：{"超阈" if out.get("large") else "未超阈"}'
                 f'（{crit}）',
                 evidence=(f'residual={out.get("residual")}',
                           f'z={z}'),
                 confidence=0.7 if out.get('large') else 0.4,
                 quote=f'fault=closure_mismatch')
+    return run
+
+
+def _d2_role(*, checker, sigma_row):
+    """D2 分支一致性检验：五个分支是否一致。"""
+    def run(bb, ctx):
+        out = checker.check(sigma_row)
+        ctx['d2'] = out
+        bb.post('D2_branch',
+                'verdict' if not out.consistent else 'hypothesis',
+                f"分支一致性：severity {out.severity:.2f}，"
+                f"离散度 {out.sigma_dispersion:.3f}，"
+                f"{'不一致' if not out.consistent else '在常见范围内'}",
+                evidence=tuple(out.evidence),
+                confidence=0.7 if not out.consistent else 0.5,
+                quote='fault=branch_inconsistent')
     return run
 
 
@@ -79,6 +95,7 @@ def run_diagnosis(*, sample_id: str,
                   ref_center=None, ref_scale=None,
                   branch_preds=None, branch_rmse=None,
                   attributor=None,
+                  consistency_checker=None, sigma_row=None,
                   advice_agent=None, use_llm_critic: bool = False,
                   trigger_kwargs: Optional[Dict] = None) -> Dict[str, Any]:
     """跑一次完整诊断。返回可直接喂给 Reporter.build(diagnosis=...) 的结构。
@@ -100,7 +117,11 @@ def run_diagnosis(*, sample_id: str,
         roles['D1_anomaly'] = _d1_role(X_views=X_views,
                                        reference=reference,
                                        agent=anomaly_agent)
-    # ⭐ 成分一致性检验（原 D2）已移除：
+    if (consistency_checker is not None and sigma_row is not None):
+        roles['D2_branch'] = _d2_role(checker=consistency_checker,
+                                      sigma_row=sigma_row)
+
+    # 成分一致性检验（cross_target）不接入：
     #    单光谱预测所有成分时，各成分误差相关、TS 由结构性闭合产生，
     #    闭合残差由设计决定。四个候选信号在 E_report 之上
     #    最大增量 ΔAUC = +0.006，无实质贡献。
@@ -230,7 +251,7 @@ def _self_test() -> int:
     chk('只传 D2 参数时不产出诊断',
         r3['diagnosis'] is None and 'no_role_available' in r3['reasons'])
     chk('D2 已不在角色列表中',
-        'D2_cross_target' not in (r3['session'] or {}).get('ran', []))
+        'D2_branch' not in (r3['session'] or {}).get('ran', []))
 
     # ⑤ D1 与 D3 两路时都能跑，且黑板条目数 >= 2
     from a8_anomaly import AnomalyAgent

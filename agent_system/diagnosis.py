@@ -95,7 +95,7 @@ class DiagnosisSession:
 
     ## 用法
         sess = DiagnosisSession('S042', trigger)
-        sess.run({'D1_anomaly': fn1, 'D2_cross_target': fn2,
+        sess.run({'D1_anomaly': fn1, 'D2_branch': fn2,
                   'D3_divergence': fn3}, ctx=ctx)
         result = sess.finish()
 
@@ -104,7 +104,7 @@ class DiagnosisSession:
     """
 
     #: 允许参与的三路诊断角色
-    ROLES = ('D1_anomaly', 'D2_cross_target', 'D3_divergence')
+    ROLES = ('D1_anomaly', 'D2_branch', 'D3_divergence')
 
     def __init__(self, case_id: str, trigger: Trigger):
         self.bb = Blackboard(case_id, max_entries=MAX_ENTRIES)
@@ -181,7 +181,7 @@ def _self_test() -> int:
                 evidence=('view=3',), confidence=0.7)
 
     def d2(bb, ctx):
-        bb.post('D2_cross_target', 'hypothesis', 'Fat 与 TS 矛盾',
+        bb.post('D2_branch', 'hypothesis', 'Fat 与 TS 矛盾',
                 target='Fat', confidence=0.6)
 
     def d3(bb, ctx):
@@ -189,10 +189,10 @@ def _self_test() -> int:
                 confidence=0.55)
 
     sess = DiagnosisSession('S042', trig)
-    sess.run({'D1_anomaly': d1, 'D2_cross_target': d2,
+    sess.run({'D1_anomaly': d1, 'D2_branch': d2,
               'D3_divergence': d3}, ctx={})
     res = sess.finish()
-    chk('三路都执行', sorted(res.ran) == ['D1_anomaly', 'D2_cross_target',
+    chk('三路都执行', sorted(res.ran) == ['D1_anomaly', 'D2_branch',
                                           'D3_divergence'])
     chk('无失败', res.failed == [])
     chk('黑板 3 条', res.digest['n_entries'] == 3)
@@ -216,11 +216,11 @@ def _self_test() -> int:
         raise ValueError('故意失败')
 
     sess2 = DiagnosisSession('S043', trig)
-    sess2.run({'D1_anomaly': boom, 'D2_cross_target': d2,
+    sess2.run({'D1_anomaly': boom, 'D2_branch': d2,
                'D3_divergence': d3}, ctx={})
     res2 = sess2.finish()
     chk('失败被记录', len(res2.failed) == 1 and 'D1_anomaly' in res2.failed[0])
-    chk('其余两路仍完成', sorted(res2.ran) == ['D2_cross_target',
+    chk('其余两路仍完成', sorted(res2.ran) == ['D2_branch',
                                               'D3_divergence'])
     chk('失败时黑板仍有 2 条', res2.digest['n_entries'] == 2)
 

@@ -225,7 +225,7 @@ def _self_test() -> int:
     bb = Blackboard('S1')
     bb.post('D1_anomaly', 'verdict', '尖峰', evidence=('z=31',),
             confidence=0.8, quote='fault=spike')
-    bb.post('D2_cross_target', 'verdict', '尖峰', evidence=('r=0.4',),
+    bb.post('D2_branch', 'verdict', '尖峰', evidence=('r=0.4',),
             confidence=0.7, quote='fault=spike')
     s = sa.consolidate(bb)
     c = ka.critique(s, bb)
@@ -262,7 +262,7 @@ def _self_test() -> int:
     # ⑥ 全冲突但报一致 ⇒ 质疑
     bb3 = Blackboard('S3')
     for k in range(3):
-        bb3.post(('D1_anomaly', 'D2_cross_target', 'D3_divergence')[k],
+        bb3.post(('D1_anomaly', 'D2_branch', 'D3_divergence')[k],
                  'hypothesis', f'类{k}', evidence=('x',), confidence=0.5,
                  quote=f'fault=cat{k}')
     s3 = sa.consolidate(bb3)

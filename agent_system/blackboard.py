@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence
 MAX_ENTRIES = 32
 
 #: 允许的来源角色
-AGENTS = ('D1_anomaly', 'D2_cross_target', 'D3_divergence',
+AGENTS = ('D1_anomaly', 'D2_branch', 'D3_divergence',
           'S1_summary', 'K1_critic', 'E1_explain', 'human')
 
 #: 发现的类别
@@ -217,7 +217,7 @@ def _self_test() -> int:
     # 上限
     bb2 = Blackboard('S1', max_entries=2)
     bb2.post('D1_anomaly', 'note', 'a')
-    bb2.post('D2_cross_target', 'note', 'b')
+    bb2.post('D2_branch', 'note', 'b')
     hit = False
     try:
         bb2.post('D3_divergence', 'note', 'c')
@@ -237,13 +237,13 @@ def _self_test() -> int:
     # 三路并行分工：各角色独立写入
     bb3 = Blackboard('S7')
     bb3.post('D1_anomaly', 'hypothesis', '尖峰', confidence=0.8)
-    bb3.post('D2_cross_target', 'hypothesis', 'Fat 可疑', target='Fat')
+    bb3.post('D2_branch', 'hypothesis', 'Fat 可疑', target='Fat')
     bb3.post('D3_divergence', 'hypothesis', '视图 2 拖后腿')
     chk('三路都能写', len(bb3) == 3)
     chk('来源可区分',
-        bb3.agents_that_posted() == ['D1_anomaly', 'D2_cross_target',
+        bb3.agents_that_posted() == ['D1_anomaly', 'D2_branch',
                                      'D3_divergence'])
-    chk('按角色查询', len(bb3.by_agent('D2_cross_target')) == 1)
+    chk('按角色查询', len(bb3.by_agent('D2_branch')) == 1)
     chk('按类别查询', len(bb3.hypotheses()) == 3 and len(bb3.verdicts()) == 0)
 
     # 汇总摘要
