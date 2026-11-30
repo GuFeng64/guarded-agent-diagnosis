@@ -26,7 +26,7 @@
 
 换成开放一点的活儿，比如写排查建议，语言模型切题率 100%，编造数字 0。
 
-所以系统长这样：多个职责明确的角色，共享一个只追加的黑板，判定交给规则，表达交给模型。
+所以系统长这样：三个自主 Agent 加十二个确定性模块，通过一块只追加的黑板协作。三个诊断 Agent 并行工作，往同一块黑板各写各的发现，再由合议投票收口、批评复核。判定由规则持有，表达交给模型。
 语言模型有提议权，最终决定由规则做，门控不过就回退。
 
 ## 三条保证，每条都能被测试推翻
@@ -146,7 +146,7 @@ w = q · (σ / σ_typical)^0.5
 pip install -r requirements.txt
 
 python demo/run_demo.py             # 决策层端到端演示
-python demo/run_diagnosis_demo.py   # 诊断层多角色协作演示
+python demo/run_diagnosis_demo.py   # 诊断层多 Agent 协作演示
 python examples/show_cases.py       # 门控拦截案例，建议先看这个
 python agent_system/run_tests.py    # 测试套件
 ```
